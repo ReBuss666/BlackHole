@@ -1,34 +1,31 @@
 cmake_minimum_required(VERSION 3.10)
-project(BlackHole)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+project(BlackHole LANGUAGES CXX)
 
-# standart c++17
-set(Open_GL_PREFFERENCE GLVND)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(OpenGL_GL_PREFERENCE GLVND)
 
-# .h files dir:
-include_directories(include)
-
-# find packages
-set(Open_GL_PREFERENCE GLVND)
 find_package(OpenGL REQUIRED)
-find_package(GLEW)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(EPOXY REQUIRED IMPORTED_TARGET epoxy)
 find_package(glfw3 REQUIRED)
 find_package(glm REQUIRED)
 
-# .cpp files dir:
-file(GLOB_RECURSE SOURCES "src/*.cpp")
-
-# add executable
+file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS "src/*.cpp")
 add_executable(BlackHole ${SOURCES})
 
-# linking libraries
-target_link_libraries(BlackHole
-    PRIVATE
+target_include_directories(BlackHole PRIVATE include)
+target_compile_definitions(BlackHole PRIVATE
+    BLACKHOLE_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+    GLFW_INCLUDE_NONE)
+target_link_libraries(BlackHole PRIVATE
     OpenGL::GL
-    GLEW::GLEW
+    PkgConfig::EPOXY
     glfw
-    glm::glm
-)
+    glm::glm)
 
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(BlackHole PRIVATE -Wall -Wextra -Wpedantic)
+endif()

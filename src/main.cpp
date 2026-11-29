@@ -1,84 +1,115 @@
-#include <GL/glew.h>
+#include <epoxy/gl.h>
 #include <GLFW/glfw3.h>
+
 #include <iostream>
 
-#include "menu.h"
-#include "scene.h"
+#include "camera.h"
+#include "engine.h"
 
-GLFWwindow *initWindow(int width, int height, const char *title) {
-  if (!glfwInit()) {
-    std::cerr << "Failed to initialize GLFW\n";
-    return nullptr;
-  }
-  glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-  glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
-  glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+namespace {
 
-  GLFWwindow *window = glfwCreateWindow(width, height, title, nullptr, nullptr);
-  if (!window) {
-    std::cerr << "Failed to create window\n";
-    glfwTerminate();
-    return nullptr;
-  }
+struct App {
+    OrbitCamera camera;
+    Engine *engine = nullptr;
+    float simTime = 0.0f;
+    bool paused = false;
+};
 
-  glfwMakeContextCurrent(window);
-  glewExperimental = GL_TRUE;
-
-  if (glewInit() != GLEW_OK) {
-    std::cerr << "Failed to initialize GLEW\n";
-    glfwDestroyWindow(window);
-    glfwTerminate();
-    return nullptr;
-  }
-
-  return window;
+void onMouseButton(GLFWwindow *win, int button, int action, int /*mods*/) {
+    App *app = static_cast<App *>(glfwGetWindowUserPointer(win));
+    if (app == nullptr || button != GLFW_MOUSE_BUTTON_LEFT) {
+        return;
+    }
+    if (action == GLFW_PRESS) {
+        double x = 0.0;
+        double y = 0.0;
+        glfwGetCursorPos(win, &x, &y);
+        app->camera.beginDrag(x, y);
+    } else if (action == GLFW_RELEASE) {
+        app->camera.endDrag();
+    }
 }
 
-int main() {
-  // GLFW Initialize
-  GLFWwindow *window = initWindow(800, 600, "BlackHole");
-  if (!window)
-    return -1;
-
-  // Initialize of system scenes
-  Scene *activeScene = new MenuScene();
-  double lastTime = glfwGetTime();
-
-  while (!glfwWindowShouldClose(window)) {
-    double now = glfwGetTime();
-    float dt = static_cast<float>(now - lastTime);
-    lastTime = now;
-
-    // physic and logic of curr state:
-    SceneType nextScene = activeScene->update(dt);
-
-    // active scene toggler
-    if (nextScene != SceneType::NONE)
-      delete activeScene;
-
-    switch (nextScene) {
-    case SceneType::MENU:
-      activeScene = new MenuScene();
-      break;
-    case SceneType::SIM_2D:
-      // activeScene = new Sim2DScene();
-      break;
-    case SceneType::EXIT:
-      glfwSetWindowShouldClose(window, true);
-      break;
-    default:
-      break;
+void onCursorPos(GLFWwindow *win, double x, double y) {
+    App *app = static_cast<App *>(glfwGetWindowUserPointer(win));
+    if (app != nullptr) {
+        app->camera.drag(x, y);
     }
-    // render curr scene:
-    activeScene->render();
+}
 
-    glfwSwapBuffers(window);
-    glfwPollEvents();
-  }
+void onScroll(GLFWwindow *win, double /*xoffset*/, double yoffset) {
+    App *app = static_cast<App *>(glfwGetWindowUserPointer(win));
+    if (app != nullptr) {
+        app->camera.zoom(yoffset);
+    }
+}
 
-  // cleaning up after:
-  delete activeScene;
-  glfwTerminate();
+void onKey(GLFWwindow *win, int key, int /*scancode*/, int action,
+           int /*mods*/) {
+    App *app = static_cast<App *>(glfwGetWindowUserPointer(win));
+    if (app == nullptr || action != GLFW_PRESS) {
+        return;
+    }
 
-  return 0;
+    switch (key) {
+    case GLFW_KEY_ESCAPE:
+        glfwSetWindowShouldClose(win, GLFW_TRUE);
+        break;
+    case GLFW_KEY_G:
+        if (app->engine != nullptr) {
+            app->engine->toggleGrid();
+        }
+        break;
+    case GLFW_KEY_SPACE:
+        app->paused = !app->paused;
+        break;
+    case GLFW_KEY_R:
+        app->camera.reset();
+        break;
+    default:
+        break;
+    }
+}
+
+} // namespace
+
+int main() {
+    try {
+        Engine engine;
+
+        App app;
+        app.engine = &engine;
+
+        GLFWwindow *win = engine.window();
+        glfwSetWindowUserPointer(win, &app);
+        glfwSetMouseButtonCallback(win, onMouseButton);
+        glfwSetCursorPosCallback(win, onCursorPos);
+        glfwSetScrollCallback(win, onScroll);
+        glfwSetKeyCallback(win, onKey);
+
+        glfwSetWindowTitle(
+            win,
+            "Black Hole | LMB: orbit | scroll: zoom | G: grid | "
+            "Space: pause | R: reset | Esc: quit");
+
+        double lastTime = glfwGetTime();
+
+        while (!engine.shouldClose()) {
+            const double now = glfwGetTime();
+            const float dt = static_cast<float>(now - lastTime);
+            lastTime = now;
+
+            if (!app.paused) {
+                app.simTime += dt;
+            }
+
+            engine.render(app.camera, app.simTime);
+            engine.swapAndPoll();
+        }
+    } catch (const std::exception &error) {
+        std::cerr << "Black Hole failed: " << error.what() << '\n';
+        return 1;
+    }
+
+    return 0;
 }
