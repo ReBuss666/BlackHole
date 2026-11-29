@@ -26,8 +26,3 @@ cmake -S . -B build-current -DCMAKE_BUILD_TYPE=Release
 cmake --build build-current -j
 ./build-current/BlackHole
 ```
-
-## Модели из Blender
-
-Библиотека `tinyobjloader` подключена (`include/tiny_obj_loader.h`) для
-последующей загрузки `.obj`-моделей и их гравитационного искажения в compute-шейдере.
