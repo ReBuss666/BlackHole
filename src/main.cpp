@@ -1,7 +1,9 @@
 #include <epoxy/gl.h>
 #include <GLFW/glfw3.h>
 
+#include <cmath>
 #include <iostream>
+#include <string>
 
 #include "camera.h"
 #include "engine.h"
@@ -93,11 +95,26 @@ int main() {
             "Space: pause | R: reset | Esc: quit");
 
         double lastTime = glfwGetTime();
+        double fpsTimer = 0.0;
+        int fpsFrames = 0;
 
         while (!engine.shouldClose()) {
             const double now = glfwGetTime();
             const float dt = static_cast<float>(now - lastTime);
             lastTime = now;
+
+            fpsTimer += dt;
+            ++fpsFrames;
+            if (fpsTimer >= 0.5) {
+                const int fps = static_cast<int>(std::lround(fpsFrames / fpsTimer));
+                const std::string title =
+                    "Black Hole | " + std::to_string(fps) +
+                    " FPS | LMB: orbit | scroll: zoom | G: grid | "
+                    "Space: pause | R: reset | Esc: quit";
+                glfwSetWindowTitle(win, title.c_str());
+                fpsTimer = 0.0;
+                fpsFrames = 0;
+            }
 
             if (!app.paused) {
                 app.simTime += dt;

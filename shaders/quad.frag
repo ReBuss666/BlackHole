@@ -20,15 +20,26 @@ void main() {
     vec3 color = texture(uScene, vUV).rgb;
 
     // Cheap disc-shaped bloom around the brightest parts.
+    const vec2 kBloomOffsets[12] = vec2[12](
+        vec2( 1.000000,  0.000000) * (1.0 / 12.0),
+        vec2(-0.737369,  0.675490) * (2.0 / 12.0),
+        vec2( 0.087499, -0.996165) * (3.0 / 12.0),
+        vec2( 0.608351,  0.793668) * (4.0 / 12.0),
+        vec2(-0.984685, -0.174345) * (5.0 / 12.0),
+        vec2( 0.843854, -0.536573) * (6.0 / 12.0),
+        vec2(-0.259827,  0.965655) * (7.0 / 12.0),
+        vec2(-0.461036, -0.887381) * (8.0 / 12.0),
+        vec2( 0.939523,  0.342486) * (9.0 / 12.0),
+        vec2(-0.924584,  0.380979) * (10.0 / 12.0),
+        vec2( 0.424163, -0.905586) * (11.0 / 12.0),
+        vec2( 0.298734,  0.954336) * (12.0 / 12.0)
+    );
     vec3 bloom = vec3(0.0);
-    const int N = 12;
-    for (int i = 0; i < N; ++i) {
-        float ang = float(i) * 2.39996323;
-        float rad = (float(i) + 1.0) / float(N);
-        vec2 off = vec2(cos(ang), sin(ang)) * rad * 18.0 * uTexel;
+    for (int i = 0; i < 12; ++i) {
+        vec2 off = kBloomOffsets[i] * 18.0 * uTexel;
         bloom += max(texture(uScene, vUV + off).rgb - 0.9, 0.0);
     }
-    bloom /= float(N);
+    bloom *= (1.0 / 12.0);
 
     color += bloom * 0.4;
     color *= uExposure;

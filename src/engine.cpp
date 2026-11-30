@@ -8,7 +8,6 @@
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
-#include <vector>
 
 #ifndef BLACKHOLE_SHADER_DIR
 #define BLACKHOLE_SHADER_DIR "shaders"
@@ -20,6 +19,7 @@ constexpr int kInitialWidth = 1280;
 constexpr int kInitialHeight = 800;
 constexpr float kFovDegrees = 60.0f;
 constexpr float kRenderScale = 0.75f;
+constexpr int kSkyCubeSize = 1536;
 
 constexpr float kDiskInner = 2.3f;
 constexpr float kDiskOuter = 6.0f;
@@ -58,6 +58,9 @@ Engine::Engine() {
 }
 
 Engine::~Engine() {
+    if (skyCubemap_) {
+        glDeleteTextures(1, &skyCubemap_);
+    }
     if (sceneTexture_) {
         glDeleteTextures(1, &sceneTexture_);
     }
@@ -150,10 +153,50 @@ GLuint Engine::loadComputeProgram(const std::string &path) {
     return program;
 }
 
+void Engine::bakeSkyCubemap() {
+    glGenTextures(1, &skyCubemap_);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, skyCubemap_);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+
+    for (int face = 0; face < 6; ++face) {
+        glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, GL_RGBA16F,
+                     kSkyCubeSize, kSkyCubeSize, 0, GL_RGBA, GL_FLOAT, nullptr);
+    }
+    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+
+    const std::string dir = BLACKHOLE_SHADER_DIR;
+    const GLuint skyProgram = loadComputeProgram(dir + "/sky.comp");
+    const GLint uFace = glGetUniformLocation(skyProgram, "uFace");
+    const GLint uSize = glGetUniformLocation(skyProgram, "uSize");
+
+    glUseProgram(skyProgram);
+    glUniform1i(uSize, kSkyCubeSize);
+
+    const GLuint groups = static_cast<GLuint>((kSkyCubeSize + 7) / 8);
+    for (int face = 0; face < 6; ++face) {
+        glBindImageTexture(0, skyCubemap_, 0, GL_FALSE, face, GL_WRITE_ONLY,
+                           GL_RGBA16F);
+        glUniform1i(uFace, face);
+        glDispatchCompute(groups, groups, 1);
+    }
+
+    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
+                    GL_TEXTURE_FETCH_BARRIER_BIT);
+    glUseProgram(0);
+    glDeleteProgram(skyProgram);
+}
+
 void Engine::initGL() {
     std::cout << "OpenGL " << reinterpret_cast<const char *>(glGetString(GL_VERSION))
               << " | " << reinterpret_cast<const char *>(glGetString(GL_RENDERER))
               << '\n';
+
+    glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+    bakeSkyCubemap();
 
     const std::string dir = BLACKHOLE_SHADER_DIR;
     computeProgram_ = loadComputeProgram(dir + "/geodesic.comp");
@@ -163,21 +206,27 @@ void Engine::initGL() {
     uCamRight_ = glGetUniformLocation(computeProgram_, "uCamRight");
     uCamUp_ = glGetUniformLocation(computeProgram_, "uCamUp");
     uCamForward_ = glGetUniformLocation(computeProgram_, "uCamForward");
-    uTanHalfFov_ = glGetUniformLocation(computeProgram_, "uTanHalfFov");
     uAspect_ = glGetUniformLocation(computeProgram_, "uAspect");
     uTime_ = glGetUniformLocation(computeProgram_, "uTime");
-    uDiskR1_ = glGetUniformLocation(computeProgram_, "uDiskR1");
-    uDiskR2_ = glGetUniformLocation(computeProgram_, "uDiskR2");
     uImageW_ = glGetUniformLocation(computeProgram_, "uImageW");
     uImageH_ = glGetUniformLocation(computeProgram_, "uImageH");
     uGridOn_ = glGetUniformLocation(computeProgram_, "uGridOn");
-    uGridSpacing_ = glGetUniformLocation(computeProgram_, "uGridSpacing");
-    uGridExtent_ = glGetUniformLocation(computeProgram_, "uGridExtent");
-    uGridHeight_ = glGetUniformLocation(computeProgram_, "uGridHeight");
 
-    uScene_ = glGetUniformLocation(quadProgram_, "uScene");
+    glUseProgram(computeProgram_);
+    glUniform1f(glGetUniformLocation(computeProgram_, "uTanHalfFov"),
+                std::tan(glm::radians(kFovDegrees) * 0.5f));
+    glUniform1f(glGetUniformLocation(computeProgram_, "uDiskR1"), kDiskInner);
+    glUniform1f(glGetUniformLocation(computeProgram_, "uDiskR2"), kDiskOuter);
+    glUniform1f(glGetUniformLocation(computeProgram_, "uGridSpacing"), kGridSpacing);
+    glUniform1f(glGetUniformLocation(computeProgram_, "uGridExtent"), kGridExtent);
+    glUniform1f(glGetUniformLocation(computeProgram_, "uGridHeight"), kGridHeight);
+    glUniform1i(glGetUniformLocation(computeProgram_, "uSkyCube"), 1);
+
     uTexel_ = glGetUniformLocation(quadProgram_, "uTexel");
-    uExposure_ = glGetUniformLocation(quadProgram_, "uExposure");
+    glUseProgram(quadProgram_);
+    glUniform1i(glGetUniformLocation(quadProgram_, "uScene"), 0);
+    glUniform1f(glGetUniformLocation(quadProgram_, "uExposure"), kExposure);
+    glUseProgram(0);
 
     glGenVertexArrays(1, &emptyVAO_);
 
@@ -201,6 +250,16 @@ void Engine::resizeSceneTexture(int w, int h) {
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA,
                  GL_FLOAT, nullptr);
     glBindTexture(GL_TEXTURE_2D, 0);
+
+    glUseProgram(computeProgram_);
+    glUniform1f(uAspect_, static_cast<float>(texW_) / static_cast<float>(texH_));
+    glUniform1i(uImageW_, texW_);
+    glUniform1i(uImageH_, texH_);
+
+    glUseProgram(quadProgram_);
+    glUniform2f(uTexel_, 1.0f / static_cast<float>(texW_),
+                1.0f / static_cast<float>(texH_));
+    glUseProgram(0);
 }
 
 void Engine::dispatch(const OrbitCamera &cam, float time) {
@@ -216,20 +275,13 @@ void Engine::dispatch(const OrbitCamera &cam, float time) {
     glUniform3fv(uCamRight_, 1, glm::value_ptr(right));
     glUniform3fv(uCamUp_, 1, glm::value_ptr(up));
     glUniform3fv(uCamForward_, 1, glm::value_ptr(fwd));
-    glUniform1f(uTanHalfFov_, std::tan(glm::radians(kFovDegrees) * 0.5f));
-    glUniform1f(uAspect_, static_cast<float>(texW_) / static_cast<float>(texH_));
     glUniform1f(uTime_, time);
-    glUniform1f(uDiskR1_, kDiskInner);
-    glUniform1f(uDiskR2_, kDiskOuter);
-    glUniform1i(uImageW_, texW_);
-    glUniform1i(uImageH_, texH_);
     glUniform1i(uGridOn_, gridOn_ ? 1 : 0);
-    glUniform1f(uGridSpacing_, kGridSpacing);
-    glUniform1f(uGridExtent_, kGridExtent);
-    glUniform1f(uGridHeight_, kGridHeight);
 
     glBindImageTexture(0, sceneTexture_, 0, GL_FALSE, 0, GL_WRITE_ONLY,
                        GL_RGBA16F);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, skyCubemap_);
 
     const GLuint groupsX = static_cast<GLuint>((texW_ + 7) / 8);
     const GLuint groupsY = static_cast<GLuint>((texH_ + 7) / 8);
@@ -242,10 +294,6 @@ void Engine::drawComposite() {
     glUseProgram(quadProgram_);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, sceneTexture_);
-    glUniform1i(uScene_, 0);
-    glUniform2f(uTexel_, 1.0f / static_cast<float>(texW_),
-                1.0f / static_cast<float>(texH_));
-    glUniform1f(uExposure_, kExposure);
 
     glBindVertexArray(emptyVAO_);
     glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -275,8 +323,6 @@ void Engine::render(const OrbitCamera &cam, float time) {
     glViewport(0, 0, fbW_, fbH_);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
 
     dispatch(cam, time);
     drawComposite();

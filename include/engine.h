@@ -33,6 +33,7 @@ private:
   GLuint quadProgram_ = 0;
   GLuint emptyVAO_ = 0;
   GLuint sceneTexture_ = 0;
+  GLuint skyCubemap_ = 0;
 
   int fbW_ = 1280;
   int fbH_ = 800;
@@ -45,23 +46,16 @@ private:
   GLint uCamRight_ = -1;
   GLint uCamUp_ = -1;
   GLint uCamForward_ = -1;
-  GLint uTanHalfFov_ = -1;
   GLint uAspect_ = -1;
   GLint uTime_ = -1;
-  GLint uDiskR1_ = -1;
-  GLint uDiskR2_ = -1;
   GLint uImageW_ = -1;
   GLint uImageH_ = -1;
   GLint uGridOn_ = -1;
-  GLint uGridSpacing_ = -1;
-  GLint uGridExtent_ = -1;
-  GLint uGridHeight_ = -1;
 
-  GLint uScene_ = -1;
   GLint uTexel_ = -1;
-  GLint uExposure_ = -1;
 
   void initGL();
+  void bakeSkyCubemap();
   void resizeSceneTexture(int w, int h);
   void dispatch(const OrbitCamera &cam, float time);
   void drawComposite();
