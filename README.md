@@ -24,7 +24,8 @@ compute-шейдер (`shaders/geodesic.comp`) интегрирует нулев
 Зависимости: CMake, C++17-компилятор, OpenGL 4.3+, GLFW 3, libepoxy, pkg-config, GLM.
 
 ```sh
-cmake -S . -B build-current -DCMAKE_BUILD_TYPE=Release
-cmake --build build-current -j
-./build-current/BlackHole
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+./build/BlackHole
+
 ```
