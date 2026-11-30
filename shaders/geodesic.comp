@@ -1,9 +1,12 @@
 #version 430
 layout(local_size_x = 8, local_size_y = 8) in;
 
-// HDR output, tone-mapped by the composite pass.
 layout(binding = 0, rgba16f) writeonly uniform image2D outImage;
-layout(binding = 1) uniform samplerCube uSkyCube;
+
+// Suzanne mesh: 6 × vec4 per triangle  →  v0, v1, v2, n0, n1, n2 (world-space)
+layout(std430, binding = 1) readonly restrict buffer MeshSSBO {
+    vec4 meshData[];
+};
 
 uniform vec3  uCamPos;
 uniform vec3  uCamRight;
@@ -21,285 +24,319 @@ uniform int   uImageH;
 uniform int   uGridOn;
 uniform float uGridSpacing;
 uniform float uGridExtent;
-uniform float uGridHeight;
 
-const float RS = 1.0;          // Schwarzschild radius (M = 0.5)
-const float M  = 0.5;
-const float ESCAPE_R = 55.0;
-const float ESCAPE_R2 = ESCAPE_R * ESCAPE_R;
-const float HORIZON_R2 = 1.00100025; // (RS * 1.0005)^2
-const float PHOTON_CAPTURE_R2 = 2.22;
-const int   MAX_STEPS = 420;
+uniform int   uTriCount;      // 0 → mesh disabled
+uniform vec3  uMeshCenter;
+uniform float uMeshRadius;
 
-// ------------------------------------------------------------------
-// Noise for accretion disk turbulence
-// ------------------------------------------------------------------
-float hash13(vec3 p3) {
-    p3 = fract(p3 * 0.1031);
-    p3 += dot(p3, p3.zyx + 31.32);
-    return fract((p3.x + p3.y) * p3.z);
+const float PI      = 3.141592653589793;
+const float RS      = 1.0;
+const float M       = 0.5;
+const float ESC_R2  = 50.0 * 50.0;
+const float HOR_R2  = 1.0010f * 1.0010f;   // (RS * 1.001)^2
+const float PHO_R2  = 2.26;                 // ≈ (1.5 RS)^2 – photon sphere
+const int   MAX_STEPS = 500;
+
+// ----------------------------------------------------------------
+// Value noise (for disk turbulence only)
+// ----------------------------------------------------------------
+float hash13(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.zyx + 31.32);
+    return fract((p.x + p.y) * p.z);
 }
 
 float vnoise(vec3 p) {
     vec3 i = floor(p);
     vec3 f = fract(p);
     vec3 u = f * f * (3.0 - 2.0 * f);
-
-    float n000 = hash13(i + vec3(0.0, 0.0, 0.0));
-    float n100 = hash13(i + vec3(1.0, 0.0, 0.0));
-    float n010 = hash13(i + vec3(0.0, 1.0, 0.0));
-    float n110 = hash13(i + vec3(1.0, 1.0, 0.0));
-    float n001 = hash13(i + vec3(0.0, 0.0, 1.0));
-    float n101 = hash13(i + vec3(1.0, 0.0, 1.0));
-    float n011 = hash13(i + vec3(0.0, 1.0, 1.0));
-    float n111 = hash13(i + vec3(1.0, 1.0, 1.0));
-
-    return mix(mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y),
-               mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y), u.z);
+    return mix(
+        mix(mix(hash13(i),               hash13(i+vec3(1,0,0)), u.x),
+            mix(hash13(i+vec3(0,1,0)),   hash13(i+vec3(1,1,0)), u.x), u.y),
+        mix(mix(hash13(i+vec3(0,0,1)),   hash13(i+vec3(1,0,1)), u.x),
+            mix(hash13(i+vec3(0,1,1)),   hash13(i+vec3(1,1,1)), u.x), u.y), u.z);
 }
 
-float fbm(vec3 p, int octaves) {
-    float sum = 0.0;
-    float amp = 0.5;
-    for (int i = 0; i < octaves; ++i) {
-        sum += amp * vnoise(p);
-        p = p * 2.02 + vec3(11.7, 5.3, 7.1);
-        amp *= 0.5;
+float fbm(vec3 p, int oct) {
+    float s = 0.0, a = 0.5;
+    for (int i = 0; i < oct; ++i) {
+        s += a * vnoise(p);
+        p  = p * 2.02 + vec3(11.7, 5.3, 7.1);
+        a *= 0.5;
     }
-    return sum;
+    return s;
 }
 
-// ------------------------------------------------------------------
+// ----------------------------------------------------------------
 // Accretion disk
-// ------------------------------------------------------------------
+// ----------------------------------------------------------------
 vec3 diskColor(vec3 p, float rho, vec3 rayVel) {
     float t = clamp((rho - uDiskR1) / max(uDiskR2 - uDiskR1, 1e-3), 0.0, 1.0);
 
-    vec3 cInner = vec3(1.00, 0.93, 0.80) * 3.0;
-    vec3 cMid   = vec3(1.00, 0.40, 0.09) * 1.1;
-    vec3 cOuter = vec3(0.55, 0.09, 0.02) * 0.4;
+    vec3 col = mix(mix(vec3(1.00, 0.93, 0.80) * 3.0,
+                       vec3(1.00, 0.40, 0.09) * 1.1, smoothstep(0.0, 0.35, t)),
+                   vec3(0.55, 0.09, 0.02) * 0.4,     smoothstep(0.35, 1.0, t));
 
-    vec3 col = mix(cInner, cMid, smoothstep(0.0, 0.35, t));
-    col = mix(col, cOuter, smoothstep(0.35, 1.0, t));
-
-    // Differential (Keplerian) swirl of the turbulence pattern.
     float omega = sqrt(M / max(rho * rho * rho, 1e-4));
-    float phi = atan(p.z, p.x);
-    float sw = phi - omega * uTime * 5.0;
-    float lr = log(max(rho, 0.05));
+    float phi   = atan(p.z, p.x);
+    float sw    = phi - omega * uTime * 5.0;
+    float lr    = log(max(rho, 0.05));
+    vec3  q     = vec3(cos(sw), sin(sw), 0.0) * 2.2 + vec3(0.0, 0.0, lr * 7.0);
 
-    vec3 q = vec3(cos(sw), sin(sw), 0.0) * 2.2 + vec3(0.0, 0.0, lr * 7.0);
-    float n1 = fbm(q + vec3(0.0, 0.0, uTime * 0.05), 4) * 1.033333;
-    float n2 = fbm(q * 2.7 + vec3(4.0, 2.0, uTime * 0.12), 3) * 1.107143;
-    float turb = 0.22 + 1.55 * n1 + 0.35 * n2;
-    col *= turb;
+    float n1   = fbm(q + vec3(0.0, 0.0, uTime * 0.05),   4) * (1.0 / 0.9688);
+    float n2   = fbm(q * 2.7 + vec3(4.0, 2.0, uTime * 0.12), 3) * (1.0 / 0.875);
+    col *= 0.22 + 1.55 * n1 + 0.35 * n2;
 
-    // Bright inner rim.
     col += vec3(1.0, 0.86, 0.66) * exp(-pow((t - 0.03) * 9.0, 2.0)) * 1.2;
 
-    // Relativistic Doppler beaming + gravitational redshift.
-    vec3 vdir = normalize(vec3(-p.z, 0.0, p.x));
-    float vmag = min(sqrt(M / max(rho - RS, 0.2)), 0.85);
-    vec3 beta = vdir * vmag;
-    vec3 nObs = normalize(uCamPos - p);
+    vec3  vdir  = normalize(vec3(-p.z, 0.0, p.x));
+    float vmag  = min(sqrt(M / max(rho - RS, 0.2)), 0.85);
     float gamma = inversesqrt(max(1.0 - vmag * vmag, 1e-3));
-    float dop = 1.0 / max(gamma * (1.0 - dot(beta, nObs)), 0.05);
-    float grav = sqrt(max(1.0 - RS / rho, 0.02));
+    float dop   = 1.0 / max(gamma * (1.0 - dot(vdir * vmag, normalize(uCamPos - p))), 0.05);
+    float grav  = sqrt(max(1.0 - RS / rho, 0.02));
     float shift = clamp(dop * grav, 0.35, 2.2);
 
     col *= pow(shift, 2.2);
-    col = mix(col, col * vec3(0.72, 0.86, 1.35), clamp(shift - 1.0, 0.0, 1.0) * 0.7);
-    col = mix(col, col * vec3(1.25, 0.75, 0.55), clamp(1.0 - shift, 0.0, 1.0) * 0.5);
+    col  = mix(col, col * vec3(0.72, 0.86, 1.35), clamp(shift - 1.0, 0.0, 1.0) * 0.7);
+    col  = mix(col, col * vec3(1.25, 0.75, 0.55), clamp(1.0 - shift, 0.0, 1.0) * 0.5);
 
-    // Grazing rays travel through more emitting material -> brighter.
     float vy = abs(normalize(rayVel).y);
     col *= clamp(0.35 / max(vy, 0.08), 0.7, 1.8);
 
-    // Soft edges.
-    float edge = smoothstep(0.0, 0.02, t) * (1.0 - smoothstep(0.94, 1.0, t));
-    return col * edge;
+    return col * smoothstep(0.0, 0.02, t) * (1.0 - smoothstep(0.94, 1.0, t));
 }
 
-// ------------------------------------------------------------------
-// Warped spacetime grid (Flamm-like paraboloid below the disk)
-// ------------------------------------------------------------------
-float gridF(vec3 p) {
-    float rho = length(p.xz);
-    if (rho >= uGridExtent) {
-        return p.y;                     // flat continuation of the rim
-    }
-    if (rho <= RS) {
-        return 1e9;                     // no surface inside the throat
-    }
-    return p.y + uGridHeight - 2.0 * sqrt(rho - RS);
-}
-
-vec3 gridNormal(vec3 p) {
-    float rho = max(length(p.xz), RS + 1e-3);
-    float s = sqrt(max(rho - RS, 1e-3));
-    return normalize(vec3(-p.x / (rho * s), 1.0, -p.z / (rho * s)));
-}
-
+// ----------------------------------------------------------------
+// Flat equatorial grid  (replaces the Flamm paraboloid)
+// Grid lines: concentric circles every uGridSpacing + radial rays every 30°
+// Lives in the equatorial plane (y = 0), rho ∈ [RS, uGridExtent].
+// ----------------------------------------------------------------
 vec4 gridShade(vec3 p, float rho) {
-    vec3 toP = p - uCamPos;
-    float dist = length(toP);
-    vec3 viewDir = toP / max(dist, 1e-6);
-    float pixAng = 2.0 * uTanHalfFov / float(uImageH);
-    float cosInc = abs(dot(gridNormal(p), viewDir));
-    float footprint = dist * pixAng / max(cosInc, 0.12);
+    // Pixel-footprint-based anti-aliasing width
+    float dist = length(p - uCamPos);
+    float w    = max(dist * (2.5 * uTanHalfFov / float(uImageH)), 0.012);
 
-    float w = clamp(footprint, 0.004, uGridSpacing * 0.08);
+    // --- concentric rings ---
+    float rmod     = mod(rho, uGridSpacing);
+    float ringDist = min(rmod, uGridSpacing - rmod);
+    float ring     = 1.0 - smoothstep(0.0, w, ringDist);
 
-    float sx = abs(fract(p.x / uGridSpacing + 0.5) - 0.5) * uGridSpacing;
-    float sz = abs(fract(p.z / uGridSpacing + 0.5) - 0.5) * uGridSpacing;
-    float d = min(sx, sz);
+    // --- radial lines every 30° ---
+    float phi     = atan(p.z, p.x);                     // [-π, π]
+    float normPhi = mod(phi + 2.0 * PI, 2.0 * PI);      // [0, 2π)
+    float astep   = PI / 6.0;                            // 30°
+    float afrac   = mod(normPhi, astep);
+    float arcDist = min(afrac, astep - afrac) * rho;    // arc-length to nearest line
+    float radial  = 1.0 - smoothstep(0.0, w, arcDist);
 
-    float line = 1.0 - smoothstep(0.0, w, d);
+    float line = max(ring, radial);
 
-    // Fade the far rim and the throat.
-    float fade = 1.0 - smoothstep(uGridExtent * 0.55, uGridExtent, rho);
-    fade *= smoothstep(RS, RS + 0.25, rho);
+    // Fade near event horizon and at outer rim
+    float fade = smoothstep(RS, RS + 0.5, rho)
+               * (1.0 - smoothstep(uGridExtent * 0.65, uGridExtent, rho));
 
-    vec3 col = mix(vec3(0.10, 0.42, 1.00),
-                   vec3(0.55, 0.90, 1.00),
-                   1.0 - smoothstep(1.5, 9.0, rho));
-    col *= 0.45 + 1.2 * exp(-(rho - RS) * 0.22);
-    col *= 0.90 + 0.10 * sin(rho * 2.0 - uTime * 1.5);
+    // Blue-white, pulsing outward
+    vec3 col = mix(vec3(0.08, 0.35, 1.00), vec3(0.50, 0.85, 1.00),
+                   1.0 - smoothstep(2.0, 10.0, rho));
+    col *= 0.65 + 0.35 * sin(rho * 2.0 - uTime * 2.0);
 
-    return vec4(col, line * fade);
+    return vec4(col * 1.5, line * fade);
 }
 
-// ------------------------------------------------------------------
-// Null geodesics in Schwarzschild spacetime.
-// Cartesian form:  a = -3 M h^2 r / |r|^5  (h = |r x v|)
-// ------------------------------------------------------------------
+// ----------------------------------------------------------------
+// Suzanne shading
+// ----------------------------------------------------------------
+vec3 meshColor(vec3 hp, vec3 n, vec3 rd) {
+    vec3 V = -rd;
+
+    // Key light: accretion disk / black hole, roughly toward origin
+    vec3 diskDir  = normalize(-hp);
+    float diskDiff = max(dot(n, diskDir), 0.0);
+
+    // Faint cool fill from above
+    float topDiff = max(dot(n, vec3(0.0, 1.0, 0.0)), 0.0);
+
+    vec3 baseCol = vec3(0.55, 0.57, 0.60);
+    vec3 col  = baseCol * (0.03 + 0.12 * topDiff)
+              + vec3(1.0, 0.52, 0.12) * diskDiff * 0.9 * baseCol;
+
+    // Specular (Blinn-Phong, disk light)
+    vec3  H    = normalize(diskDir + V);
+    float spec = pow(max(dot(n, H), 0.0), 64.0) * 0.75;
+    col += vec3(1.0, 0.72, 0.42) * spec;
+
+    // Blue Fresnel rim
+    float fresnel = pow(1.0 - max(dot(V, n), 0.0), 3.5);
+    col += vec3(0.18, 0.45, 1.00) * fresnel * 0.55;
+
+    return col;
+}
+
+// ----------------------------------------------------------------
+// Möller-Trumbore triangle intersection
+// Returns t along unit ray rd from origin ro, or -1 on miss.
+// u, v are barycentric coords (w = 1 - u - v at v0).
+// ----------------------------------------------------------------
+float hitTri(vec3 ro, vec3 rd,
+             vec3 v0, vec3 v1, vec3 v2,
+             out float u, out float v)
+{
+    vec3  e1 = v1 - v0,  e2 = v2 - v0;
+    vec3  h  = cross(rd, e2);
+    float a  = dot(e1, h);
+    if (abs(a) < 1e-7) return -1.0;
+    float f  = 1.0 / a;
+    vec3  s  = ro - v0;
+    u = f * dot(s, h);
+    if (u < 0.0 || u > 1.0) return -1.0;
+    vec3  q = cross(s, e1);
+    v = f * dot(rd, q);
+    if (v < 0.0 || u + v > 1.0) return -1.0;
+    float t = f * dot(e2, q);
+    return (t > 1e-5) ? t : -1.0;
+}
+
+// Check whether the ray segment [ro … ro + rd*segLen] hits the mesh.
+// rd must be unit-length. Returns true and fills hitCol on success.
+bool checkMesh(vec3 ro, vec3 rd, float segLen, out vec3 hitCol)
+{
+    // --- bounding-sphere cull ---
+    vec3  oc  = uMeshCenter - ro;
+    float tca = dot(oc, rd);
+    float d2  = dot(oc, oc) - tca * tca;
+    float r2  = uMeshRadius * uMeshRadius;
+    if (d2 > r2) return false;
+    float thc = sqrt(max(r2 - d2, 0.0));
+    if (tca + thc < 0.0 || tca - thc > segLen) return false;
+
+    // --- triangle loop ---
+    float bestT  = segLen;
+    int   bestTi = -1;
+    float bestU  = 0.0,  bestV = 0.0;
+
+    for (int ti = 0; ti < uTriCount; ++ti) {
+        vec3 tv0 = meshData[ti*6 + 0].xyz;
+        vec3 tv1 = meshData[ti*6 + 1].xyz;
+        vec3 tv2 = meshData[ti*6 + 2].xyz;
+        float mu, mv;
+        float mt = hitTri(ro, rd, tv0, tv1, tv2, mu, mv);
+        if (mt > 0.0 && mt < bestT) {
+            bestT = mt;  bestTi = ti;  bestU = mu;  bestV = mv;
+        }
+    }
+    if (bestTi < 0) return false;
+
+    // Interpolate smooth normal
+    vec3 tn0 = meshData[bestTi*6 + 3].xyz;
+    vec3 tn1 = meshData[bestTi*6 + 4].xyz;
+    vec3 tn2 = meshData[bestTi*6 + 5].xyz;
+    vec3 n   = normalize((1.0 - bestU - bestV)*tn0 + bestU*tn1 + bestV*tn2);
+    vec3 hp  = ro + rd * bestT;
+    hitCol   = meshColor(hp, n, rd);
+    return true;
+}
+
+// ----------------------------------------------------------------
+// Geodesic acceleration: a = -1.5 h² r / |r|^5
+// neg15h2 = -1.5 * h²  (pre-computed, negative)
+// ----------------------------------------------------------------
 vec3 accel(vec3 p, float neg15h2) {
-    float r2 = max(dot(p, p), 1e-8);
-    float invR = inversesqrt(r2);
+    float r2    = max(dot(p, p), 1e-8);
+    float invR  = inversesqrt(r2);
     float invR2 = invR * invR;
     return (neg15h2 * invR2 * invR2 * invR) * p;
 }
 
+// ================================================================
 void main() {
     ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
-    if (pix.x >= uImageW || pix.y >= uImageH) {
-        return;
-    }
+    if (pix.x >= uImageW || pix.y >= uImageH) return;
 
-    // Camera ray.
-    float u = (2.0 * (float(pix.x) + 0.5) / float(uImageW) - 1.0)
-            * uAspect * uTanHalfFov;
-    float v = (2.0 * (float(pix.y) + 0.5) / float(uImageH) - 1.0)
-            * uTanHalfFov;
-    vec3 dir = normalize(u * uCamRight + v * uCamUp + uCamForward);
+    // Camera ray
+    float pu  = (2.0*(float(pix.x)+0.5)/float(uImageW) - 1.0) * uAspect * uTanHalfFov;
+    float pv  = (2.0*(float(pix.y)+0.5)/float(uImageH) - 1.0) * uTanHalfFov;
+    vec3  dir = normalize(pu*uCamRight + pv*uCamUp + uCamForward);
 
-    vec3 pos = uCamPos;
-    vec3 vel = dir;
-
-    vec3 cr = cross(pos, vel);
+    vec3  pos     = uCamPos;
+    vec3  vel     = dir;
+    vec3  cr      = cross(pos, vel);
     float neg15h2 = -1.5 * dot(cr, cr);
 
-    float outerBound = max(uGridExtent, uDiskR2) + 0.5;
-    float outerBound2 = outerBound * outerBound;
+    vec4  gridHit = vec4(0.0);
+    bool  hasGrid = false;
+    vec3  base    = vec3(0.0);   // black background
+    bool  done    = false;
+    bool  diskHit = false;
+
     float diskR1Sq = uDiskR1 * uDiskR1;
     float diskR2Sq = uDiskR2 * uDiskR2;
 
-    float prevF = (pos.y < 0.0 && dot(pos, pos) <= outerBound2) ? gridF(pos) : 1.0;
-
-    vec4 gridHit = vec4(0.0);
-    bool hasGrid = false;
-
-    vec3 base = vec3(0.0);
-    bool done = false;
-    bool outgoingTail = false;
-
     for (int i = 0; i < MAX_STEPS; ++i) {
         float r2 = dot(pos, pos);
-        float rDotV = dot(pos, vel);
 
-        // Event horizon or guaranteed plunge inside photon sphere (r < 1.5, dr/dt < 0).
-        // Neither the disk (rho >= 2.3) nor the grid (r > 6.3 for rho <= 1.5) exists here.
-        if (r2 <= HORIZON_R2 || (r2 < PHOTON_CAPTURE_R2 && rDotV < 0.0)) {
-            base = vec3(0.0);
+        // Event horizon / certain plunge
+        if (r2 <= HOR_R2 || (r2 < PHO_R2 && dot(pos, vel) < 0.0)) {
+            done = true;
+            break;
+        }
+        // Escaped to infinity
+        if (r2 > ESC_R2 && dot(pos, vel) > 0.0) {
             done = true;
             break;
         }
 
-        // Outside both disk and grid and moving outward: cannot turn back or hit anything.
-        if (r2 > outerBound2 && rDotV > 0.0) {
-            outgoingTail = true;
-            break;
-        }
-
-        float invR = inversesqrt(max(r2, 1e-8));
-        float r = r2 * invR;
+        float invR  = inversesqrt(max(r2, 1e-8));
+        float r     = r2 * invR;
         float invR2 = invR * invR;
 
-        // Adaptive RK4 step: finer inside disk/grid, larger outside.
-        float h = (r > outerBound)
-                ? min(0.20 * r, max(0.042 * r, 0.55 * (r - outerBound)))
-                : clamp(0.04 * r, 0.04, 0.50);
+        // Adaptive RK4 step
+        float h = clamp(0.04 * r, 0.03, 0.55);
 
-        vec3 a1 = (neg15h2 * invR2 * invR2 * invR) * pos;
-        vec3 p2 = pos + 0.5 * h * vel;
-        vec3 v2 = vel + 0.5 * h * a1;
-
+        vec3 a1 = (neg15h2 * invR2*invR2*invR) * pos;
+        vec3 p2 = pos + 0.5*h*vel,  v2 = vel + 0.5*h*a1;
         vec3 a2 = accel(p2, neg15h2);
-        vec3 p3 = pos + 0.5 * h * v2;
-        vec3 v3 = vel + 0.5 * h * a2;
-
+        vec3 p3 = pos + 0.5*h*v2,   v3 = vel + 0.5*h*a2;
         vec3 a3 = accel(p3, neg15h2);
-        vec3 p4 = pos + h * v3;
-        vec3 v4 = vel + h * a3;
-
+        vec3 p4 = pos +    h*v3,    v4 = vel +    h*a3;
         vec3 a4 = accel(p4, neg15h2);
 
-        vec3 newPos = pos + (h / 6.0) * (vel + 2.0 * v2 + 2.0 * v3 + v4);
-        vec3 newVel = vel + (h / 6.0) * (a1 + 2.0 * a2 + 2.0 * a3 + a4);
+        vec3 newPos = pos + (h/6.0)*(vel + 2.0*v2 + 2.0*v3 + v4);
+        vec3 newVel = vel + (h/6.0)*(a1  + 2.0*a2 + 2.0*a3 + a4);
 
-        float newR2 = dot(newPos, newPos);
-        if (min(r2, newR2) <= outerBound2) {
-            // Disk crossing (equatorial plane, radial band).
-            bool diskHit = false;
-            float td = 2.0;
-            if (pos.y * newPos.y < 0.0) {
-                td = pos.y / (pos.y - newPos.y);
-                vec3 dp = mix(pos, newPos, td);
-                float drho2 = dot(dp.xz, dp.xz);
-                if (drho2 >= diskR1Sq && drho2 <= diskR2Sq) {
-                    vec3 dv = mix(vel, newVel, td);
-                    base = diskColor(dp, sqrt(drho2), dv);
-                    diskHit = true;
+        // --- Mesh intersection (checked first: physical priority) ---
+        if (uTriCount > 0) {
+            vec3  seg    = newPos - pos;
+            float segLen = length(seg);
+            if (segLen > 1e-7) {
+                vec3 hitCol;
+                if (checkMesh(pos, seg / segLen, segLen, hitCol)) {
+                    base = hitCol;
+                    done = true;
+                    break;
                 }
             }
+        }
 
-            // Grid crossing (first one wins, ray keeps travelling).
-            if (uGridOn == 1 && !hasGrid) {
-                if (newPos.y < 0.0) {
-                    if (pos.y >= 0.0 || r2 > outerBound2) {
-                        prevF = gridF(pos);
-                    }
-                    float newF = gridF(newPos);
-                    if (prevF > 0.0 && newF < 0.0) {
-                        float tg = prevF / max(prevF - newF, 1e-8);
-                        if (!diskHit || tg < td) {
-                            vec3 gp = mix(pos, newPos, tg);
-                            float grho = length(gp.xz);
-                            if (grho >= RS && grho <= uGridExtent) {
-                                gridHit = gridShade(gp, grho);
-                                hasGrid = true;
-                            }
-                        }
-                    }
-                    prevF = newF;
-                } else {
-                    prevF = 1.0;
-                }
-            }
+        // --- Equatorial plane crossing: disk + flat grid ---
+        if (pos.y * newPos.y < 0.0) {
+            float td    = pos.y / (pos.y - newPos.y);
+            vec3  dp    = mix(pos, newPos, td);
+            float drho2 = dot(dp.xz, dp.xz);
+            float drho  = sqrt(drho2);
 
-            if (diskHit) {
-                done = true;
+            if (drho2 >= diskR1Sq && drho2 <= diskR2Sq) {
+                // Disk hit
+                vec3 dv = mix(vel, newVel, td);
+                base    = diskColor(dp, drho, dv);
+                diskHit = true;
+                done    = true;
                 break;
+            }
+
+            // Grid (first crossing wins; ray keeps travelling)
+            if (uGridOn == 1 && !hasGrid && drho >= RS && drho <= uGridExtent) {
+                gridHit = gridShade(dp, drho);
+                hasGrid = true;
             }
         }
 
@@ -307,42 +344,17 @@ void main() {
         vel = newVel;
     }
 
-    if (outgoingTail) {
-        for (int i = 0; i < 16; ++i) {
-            float r2 = dot(pos, pos);
-            if (r2 > ESCAPE_R2) {
-                break;
-            }
-            float invR = inversesqrt(r2);
-            float r = r2 * invR;
-            float h = 0.25 * r;
-            float invR2 = invR * invR;
-
-            vec3 a1 = (neg15h2 * invR2 * invR2 * invR) * pos;
-            vec3 p2 = pos + 0.5 * h * vel;
-            vec3 v2 = vel + 0.5 * h * a1;
-
-            vec3 a2 = accel(p2, neg15h2);
-            vec3 p3 = pos + 0.5 * h * v2;
-            vec3 v3 = vel + 0.5 * h * a2;
-
-            vec3 a3 = accel(p3, neg15h2);
-            vec3 p4 = pos + h * v3;
-            vec3 v4 = vel + h * a3;
-
-            vec3 a4 = accel(p4, neg15h2);
-
-            pos += (h / 6.0) * (vel + 2.0 * v2 + 2.0 * v3 + v4);
-            vel += (h / 6.0) * (a1 + 2.0 * a2 + 2.0 * a3 + a4);
-        }
-        base = textureLod(uSkyCube, normalize(vel), 0.0).rgb;
-        done = true;
+    // Grid is composited over background unless a solid object (disk / mesh) was hit.
+    // "done && diskHit"  → disk won       → no grid on top
+    // "done && !diskHit" → mesh or horizon → no grid on top
+    // "!done || (!diskHit && !done)" handled below
+    vec3 col;
+    if (hasGrid && !diskHit && base == vec3(0.0)) {
+        // Escaped or fell into horizon, but grid plane was crossed
+        col = mix(vec3(0.0), gridHit.rgb, clamp(gridHit.a, 0.0, 1.0));
+    } else {
+        col = base;
     }
 
-    if (!done) {
-        base = textureLod(uSkyCube, normalize(vel), 0.0).rgb;
-    }
-
-    vec3 col = mix(base, gridHit.rgb, clamp(gridHit.a, 0.0, 1.0));
     imageStore(outImage, pix, vec4(col, 1.0));
 }

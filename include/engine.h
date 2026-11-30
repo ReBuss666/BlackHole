@@ -2,7 +2,6 @@
 
 #include <GLFW/glfw3.h>
 #include <epoxy/gl.h>
-
 #include <glm/glm.hpp>
 
 #include <string>
@@ -30,32 +29,40 @@ private:
   GLFWwindow *window_ = nullptr;
 
   GLuint computeProgram_ = 0;
-  GLuint quadProgram_ = 0;
-  GLuint emptyVAO_ = 0;
-  GLuint sceneTexture_ = 0;
-  GLuint skyCubemap_ = 0;
+  GLuint quadProgram_    = 0;
+  GLuint emptyVAO_       = 0;
+  GLuint sceneTexture_   = 0;
+  GLuint ssboMesh_       = 0;   // Suzanne SSBO
 
-  int fbW_ = 1280;
-  int fbH_ = 800;
-  int texW_ = 960;
-  int texH_ = 600;
+  int fbW_ = 1280, fbH_ = 800;
+  int texW_ = 960,  texH_ = 600;
 
   bool gridOn_ = true;
 
-  GLint uCamPos_ = -1;
-  GLint uCamRight_ = -1;
-  GLint uCamUp_ = -1;
+  // Compute uniforms (per-frame)
+  GLint uCamPos_     = -1;
+  GLint uCamRight_   = -1;
+  GLint uCamUp_      = -1;
   GLint uCamForward_ = -1;
-  GLint uAspect_ = -1;
-  GLint uTime_ = -1;
-  GLint uImageW_ = -1;
-  GLint uImageH_ = -1;
-  GLint uGridOn_ = -1;
+  GLint uTime_       = -1;
+  GLint uGridOn_     = -1;
 
+  // Compute uniforms (set after resize)
+  GLint uAspect_  = -1;
+  GLint uImageW_  = -1;
+  GLint uImageH_  = -1;
+
+  // Quad uniforms (set after resize)
   GLint uTexel_ = -1;
 
+  // Mesh uniforms (set once at load)
+  GLint uTriCount_    = -1;
+  GLint uMeshCenter_  = -1;
+  GLint uMeshRadius_  = -1;
+  int   meshTriCount_ = 0;
+
   void initGL();
-  void bakeSkyCubemap();
+  void loadMesh();
   void resizeSceneTexture(int w, int h);
   void dispatch(const OrbitCamera &cam, float time);
   void drawComposite();

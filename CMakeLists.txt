@@ -19,6 +19,7 @@ add_executable(BlackHole ${SOURCES})
 target_include_directories(BlackHole PRIVATE include)
 target_compile_definitions(BlackHole PRIVATE
     BLACKHOLE_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+    BLACKHOLE_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
     GLFW_INCLUDE_NONE)
 target_link_libraries(BlackHole PRIVATE
     OpenGL::GL
