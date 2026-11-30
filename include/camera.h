@@ -13,8 +13,8 @@ struct OrbitCamera {
     float minRadius = 3.0f;
     float maxRadius = 60.0f;
 
-    float azimuth = 0.65f;    // radians around +Y
-    float elevation = 1.38f;  // radians from +Y (kept above the disk plane)
+    float azimuth = 0.65f;    // radians around +Y, free
+    float elevation = 1.38f;  // radians from +Y: 0 = top pole, π = bottom pole
 
     float orbitSpeed = 0.0055f;
     float zoomSpeed = 1.2f;
@@ -24,7 +24,8 @@ struct OrbitCamera {
     double lastY = 0.0;
 
     glm::vec3 position() const {
-        const float e = glm::clamp(elevation, 0.18f, 1.5533f);
+        // Full-sphere orbit: elevation ∈ (0, π), no pole lock.
+        const float e = glm::clamp(elevation, 0.001f, 3.1406f);
         return glm::vec3(radius * std::sin(e) * std::cos(azimuth),
                          radius * std::cos(e),
                          radius * std::sin(e) * std::sin(azimuth));
@@ -57,7 +58,7 @@ struct OrbitCamera {
 
         azimuth += dx * orbitSpeed;
         elevation -= dy * orbitSpeed;
-        elevation = glm::clamp(elevation, 0.18f, 1.5533f);
+        elevation = glm::clamp(elevation, 0.001f, 3.1406f);
     }
 
     void zoom(double yoffset) {
